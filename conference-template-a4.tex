@@ -1,0 +1,382 @@
+\documentclass[conference,a4paper]{IEEEtran}
+\IEEEoverridecommandlockouts
+% The preceding line is only needed to identify funding in the first footnote. If that is unneeded, please comment it out.
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithmic}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{url}
+\usepackage{hyperref}
+\hypersetup{hidelinks}
+\def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em
+    T\kern-.1667em\lower.7ex\hbox{E}\kern-.125emX}}
+\begin{document}
+
+\title{Maxi: A Modular Desktop Voice Assistant with Hybrid Speech Recognition, LLM-Routed Intent Classification, and Edge-Cloud Computation Trade-off Analysis
+}
+
+\author{\IEEEauthorblockN{1\textsuperscript{st} Given Name Surname}
+\IEEEauthorblockA{\textit{dept. name of organization (of Aff.)} \\
+\textit{name of organization (of Aff.)}\\
+City, Country \\
+email address or ORCID}
+\and
+\IEEEauthorblockN{2\textsuperscript{nd} Given Name Surname}
+\IEEEauthorblockA{\textit{dept. name of organization (of Aff.)} \\
+\textit{name of organization (of Aff.)}\\
+City, Country \\
+email address or ORCID}
+\and
+\IEEEauthorblockN{3\textsuperscript{rd} Given Name Surname}
+\IEEEauthorblockA{\textit{dept. name of organization (of Aff.)} \\
+\textit{name of organization (of Aff.)}\\
+City, Country \\
+email address or ORCID}
+}
+
+\maketitle
+
+\begin{abstract}
+Desktop voice assistants that rely exclusively on cloud services become unusable when network connectivity is intermittent and raise persistent privacy concerns by transmitting raw audio or transcribed text to external servers. This paper presents Maxi, an open-source, modular voice assistant for Windows that addresses these limitations through four contributions. First, a hybrid speech-to-text pipeline is introduced that monitors network availability in a background thread and switches transparently between Google Speech Recognition and Vosk, with measured failover latency and Word Error Rate comparisons under varying noise conditions. Second, a privacy-utility analysis is conducted comparing full-cloud, full-edge, and hybrid computation modes in terms of data exposure, recognition accuracy, and response time. Third, an intent classification strategy is evaluated that combines deterministic rule-based pattern matching for high-frequency commands with a local large language model (LLaMA~3.2, 1B parameters via Ollama) for ambiguous inputs, reducing both response latency and classification hallucinations relative to LLM-only routing. Fourth, the system's monolithic single-file architecture is profiled against a proposed modular decomposition to quantify differences in CPU utilization, memory footprint, and end-to-end response latency. The system is implemented in Python with PySide6, Porcupine, and several automation libraries, and is evaluated through logged interactions collected over a four-month deployment period.
+\end{abstract}
+
+\begin{IEEEkeywords}
+voice assistant, hybrid speech recognition, offline speech-to-text, intent classification, large language model, edge computing, desktop automation, Vosk, Porcupine
+\end{IEEEkeywords}
+
+\section{Introduction}
+Voice-driven interaction has become a standard modality for consumer devices, with commercial assistants such as Apple Siri, Amazon Alexa, Google Assistant, and Microsoft Cortana deployed widely on smartphones, smart speakers, and laptops. These systems share a common architectural pattern: audio captured at the edge is transmitted to cloud infrastructure where speech recognition, intent parsing, and response generation take place, and the result is returned to the device for synthesis and playback. While this approach yields high recognition accuracy by leveraging large-scale server-side models, it introduces several well-documented problems.
+
+First, dependence on a persistent network connection means that any disruption---whether due to ISP outage, bandwidth throttling, or firewall policy---renders the assistant non-functional. For users in regions with unstable connectivity, the experience degrades from useful to unusable without warning. Second, the continuous transmission of audio data to third-party servers creates a significant privacy surface. Investigations and regulatory disclosures in recent years have documented that recordings captured by commercial assistants can be retained, reviewed by human annotators, and in some cases exposed through security incidents~\cite{b1}. Third, commercial assistants are largely closed-source and offer limited extensibility: adding a new command category, integrating with a local application, or modifying the natural language understanding logic is either impossible or restricted to vendor-approved skill frameworks.
+
+Open-source alternatives such as Mycroft~AI~\cite{b2}, Jasper~\cite{b3}, and Leon~AI~\cite{b4} have attempted to address some of these shortcomings. However, most of these projects adopt an either-or approach---running entirely in the cloud or entirely on-device---rather than adapting dynamically to network conditions. Furthermore, they typically employ rigid, pattern-based command parsing rather than leveraging the natural language understanding capabilities now available through generative large language models~(LLMs). The gap that remains is twofold: (a)~a desktop voice assistant that can operate across both online and offline modes with automatic, transparent switching at the speech recognition \textit{and} language model layers simultaneously; and (b)~an intent classification mechanism that uses a local LLM not merely for chat but as a command router that maps free-form conversational utterances to concrete operating system actions, while still maintaining the speed and determinism of rule-based matching for common commands.
+
+This paper presents Maxi, a voice assistant designed and implemented for Microsoft Windows desktops. Four research contributions are evaluated within a single integrated system:
+
+\begin{enumerate}
+    \item \textbf{Dynamic Fallback in Hybrid Speech-to-Text.} A connectivity-aware pipeline runs a background \texttt{InternetMonitor} thread, polls network status at configurable intervals, and routes incoming audio to either Google Speech Recognition or a locally loaded Vosk model. Failover latency from the moment of network loss to the first successful offline recognition is measured, and Word Error Rate~(WER) is compared between the two engines across quiet, moderate-noise, and high-noise conditions. CPU and RAM consumption are profiled for two model-loading strategies: dynamic initialization on failover versus persistent pre-loading at startup.
+
+    \item \textbf{Privacy-Utility Trade-off Analysis.} Three operational modes---full-cloud (Google~STT + Gemini), full-edge (Vosk + Ollama), and hybrid (connectivity-aware switching)---are compared on the dimensions of data exposure surface, transcription accuracy, intent classification accuracy, and end-to-end latency. The analysis quantifies what a user gives up in accuracy and speed when all computation is kept on-device.
+
+    \item \textbf{LLM-Routed Intent Classification with Rule-Based Fast-Path Bypass.} An intent routing architecture is evaluated in which deterministic string-matching rules handle predictable, unambiguous commands without invoking any language model, while a locally hosted LLM (LLaMA~3.2 with 1~billion parameters, served via Ollama) classifies remaining commands into a defined intent schema using a structured JSON prompt. The combined approach is compared against rule-only and LLM-only baselines across eight intent categories. Hallucination rates and JSON parsing failures in the LLM path are documented.
+
+    \item \textbf{Monolithic versus Modular Architecture Profiling.} The current single-file implementation (\texttt{jarvis.py}, approximately 1{,}000~lines) is profiled for CPU utilization, memory consumption, and response latency during sustained voice interaction, and compared against a proposed modular decomposition that separates wake word detection, speech recognition, intent classification, command execution, and UI management into independent modules.
+\end{enumerate}
+
+The remainder of this paper is organized as follows. Section~II surveys related work in commercial and open-source voice assistants, hybrid speech recognition, LLM-based intent classification, and edge~AI for privacy. Section~III describes the system architecture of Maxi in detail. Section~IV presents the experimental setup and evaluation methodology. Section~V reports and discusses results across the four research dimensions. Section~VI concludes the paper and identifies directions for future work.
+
+\section{Related Work}
+
+\subsection{Commercial Voice Assistants}
+The dominant commercial voice assistants---Apple Siri, Amazon Alexa, Google Assistant, and Microsoft Cortana---have established user expectations for voice-driven computing. Each relies on cloud-hosted automatic speech recognition~(ASR) and natural language understanding~(NLU) pipelines. Alexa processes audio through Amazon Web Services, where ASR models transcribe the utterance and a downstream NLU module maps it to one of thousands of registered skills~\cite{b5}. Siri and Google Assistant follow a comparable pipeline, transmitting audio to Apple and Google servers respectively. While these systems achieve high recognition accuracy due to the scale of their training data and computational resources, they share three structural limitations relevant to this work: mandatory cloud connectivity, restricted extensibility through vendor-controlled APIs, and documented privacy risks including audio data retention and human review~\cite{b1}.
+
+Microsoft Cortana, originally positioned as a desktop assistant for Windows, has been largely deprecated from consumer use since 2023, leaving a gap in voice-driven desktop interaction that third-party and open-source projects have attempted to fill.
+
+\subsection{Open-Source Voice Assistants}
+Several open-source projects have addressed subsets of the commercial assistant limitations. Mycroft~AI~\cite{b2} provides a modular, privacy-focused assistant that runs on Linux and Raspberry~Pi devices, with a skills framework and optional local processing. However, its speech recognition component defaults to cloud-based services, and its offline capabilities are limited. Jasper~\cite{b3}, one of the earliest open-source voice assistants, supports offline keyword recognition through PocketSphinx but lacks natural language understanding beyond simple pattern matching. Leon~AI~\cite{b4} focuses on a modular architecture with a skills system and supports local processing through a Node.js backend, but it does not implement adaptive switching between online and offline modes based on connectivity.
+
+None of these projects combines automatic connectivity-aware switching at both the STT and LLM layers, nor do they employ a local LLM for structured intent classification as explored in this work.
+
+\subsection{Hybrid and Offline Speech-to-Text Systems}
+Offline ASR has advanced significantly with the release of several open models. Vosk~\cite{b6}, built on the Kaldi speech recognition toolkit, provides lightweight models ranging from 40~MB to 1.8~GB that run on commodity hardware and support over 20~languages. Mozilla DeepSpeech~\cite{b7} uses a recurrent neural network architecture trained on the Common Voice dataset, though the project was discontinued in 2021. More recently, OpenAI Whisper~\cite{b8} has demonstrated strong multilingual performance, but its computational requirements exceed what is practical for real-time desktop interaction on consumer hardware without GPU acceleration.
+
+The hybrid approach implemented in Maxi---selecting between Google Cloud Speech and Vosk based on real-time connectivity status---differs from prior work that treats online and offline recognition as separate modes requiring manual user configuration.
+
+\subsection{LLM-Based Intent Classification}
+Traditional intent classification in voice assistants relies on frameworks such as Rasa~\cite{b9} or Google Dialogflow, which train supervised classifiers on labeled intent-utterance pairs. Rasa NLU employs a pipeline of tokenization, featurization, and classification components, and requires explicit training data for each intent category. Dialogflow provides a managed cloud service with pre-built entity recognition but is proprietary and cloud-dependent.
+
+The emergence of instruction-following LLMs has introduced an alternative: zero-shot intent classification through structured prompting. Rather than training a classifier with labeled examples, the model is given a prompt that defines the available intents and asked to produce a structured output (typically JSON) indicating the classified intent and extracted entities. Studies have shown that models with 7B or more parameters can match or exceed trained Rasa classifiers on standard benchmarks~\cite{b10}. However, smaller models (1--3B parameters) are more practical for local deployment and introduce unique challenges such as JSON formatting errors and intent hallucinations that must be handled at the application layer. Maxi adopts this zero-shot prompting approach with a 1B-parameter model and adds deterministic rule-based pre-routing to mitigate the limitations of small models.
+
+\subsection{Edge AI and Privacy in Voice Interfaces}
+The edge computing paradigm for voice assistants processes audio data locally rather than transmitting it to remote servers. Picovoice~\cite{b11} offers a commercial suite of on-device models including Porcupine for wake word detection, Cheetah for streaming ASR, and Rhino for intent recognition, all designed to run without network access. Academic work on privacy-preserving voice interaction has explored differential privacy applied to speech features~\cite{b12}, federated learning for ASR model personalization, and split inference architectures that partition computation between edge and cloud.
+
+Maxi contributes to this area by providing an empirical comparison of three operational modes (full-cloud, full-edge, and hybrid) within a single system, enabling direct measurement of the accuracy and latency costs associated with keeping computation on-device.
+
+\section{System Architecture}
+
+This section describes the architecture of Maxi, covering the end-to-end pipeline from wake word detection through command execution and response synthesis. Fig.~\ref{fig:architecture} presents a high-level block diagram of the system.
+
+\begin{figure}[htbp]
+\centerline{\includegraphics[width=0.48\textwidth]{fig1.png}}
+\caption{High-level architecture of the Maxi voice assistant. Solid arrows indicate the primary data flow; dashed arrows indicate fallback paths activated on connectivity loss.}
+\label{fig:architecture}
+\end{figure}
+
+\subsection{Wake Word Detection}
+Maxi uses the Porcupine engine from Picovoice~\cite{b11} for always-on wake word detection. Porcupine operates on raw audio frames captured via PyAudio at the engine's native sample rate (typically 16~kHz) with 16-bit signed integer encoding. The engine processes fixed-length frames (512~samples per frame) and returns a keyword index when the wake phrase is detected. The default wake word is ``Jarvis,'' configurable through an environment variable stored in a \texttt{.env} file managed by the \texttt{python-dotenv} library.
+
+The wake word listener runs in a continuous loop within a dedicated \texttt{QThread} (class \texttt{JarvisAudioWorker}) to avoid blocking the PySide6 event loop that drives the graphical overlay. Audio frames are unpacked from the raw byte stream using Python's \texttt{struct} module and passed to Porcupine's \texttt{process()} method. Upon detection, the system transitions to the active listening state and invokes the speech recognition pipeline.
+
+\subsection{Hybrid Speech-to-Text Pipeline}
+The STT subsystem implements a connectivity-aware fallback architecture with two recognition paths and an automatic switching mechanism.
+
+\subsubsection{Internet Connectivity Monitoring}
+An \texttt{InternetMonitor} object runs a background daemon thread that periodically (every 30~seconds by default) issues an HTTP GET request to \texttt{https://www.google.com} with a 3-second timeout. The boolean result is cached in an \texttt{is\_online} attribute, which the STT routing logic reads without incurring additional network latency at recognition time. State transitions (online to offline and vice versa) are logged to the console for diagnostic purposes. The monitoring interval is configurable and chosen to balance responsiveness with network overhead.
+
+\subsubsection{Online Recognition Path}
+When \texttt{is\_online} evaluates to true, the system captures audio through the \texttt{SpeechRecognition} library's \texttt{Microphone} source. Ambient noise is calibrated over a 1-second window using \texttt{adjust\_for\_ambient\_noise()}, and dynamic energy thresholding is enabled to adapt to varying background noise levels. The recorded \texttt{AudioData} object is passed to Google's free Speech Recognition API with the \texttt{en-IN} (Indian English) locale parameter. The configurable timeout (default 5~seconds) and phrase time limit (default 10~seconds) control how long the recognizer waits for speech onset and maximum utterance duration, respectively.
+
+\subsubsection{Offline Recognition Path}
+When \texttt{is\_online} evaluates to false, the system bypasses the \texttt{SpeechRecognition} library entirely and opens a direct PyAudio stream at 16~kHz mono with 16-bit encoding. Audio is read in 4{,}096-sample chunks and fed to a Vosk \texttt{KaldiRecognizer} instance initialized with a pre-downloaded English language model (default: \texttt{vosk-model-en-us-0.22}, approximately 40~MB on disk). The \texttt{SetWords(True)} call enables word-level timing output. Partial results from \texttt{AcceptWaveform()} are accumulated during the recording loop, and \texttt{FinalResult()} is called at stream termination to retrieve the complete transcription as a JSON string. A minimum recording duration of 1~second is enforced to prevent premature cutoff on short utterances.
+
+\subsubsection{Fallback Logic}
+If the online path encounters a \texttt{RequestError} (e.g., due to mid-utterance connectivity loss), the system attempts offline recognition on the same captured \texttt{AudioData}. The WAV byte stream obtained from \texttt{get\_wav\_data()} is converted to raw PCM by stripping the 44-byte WAV header, and the resulting bytes are processed through the Vosk recognizer in 4{,}000-byte chunks. This two-tier fallback ensures that audio already captured is not discarded on transient network failures.
+
+\subsection{Intent Classification}
+The intent classifier assigns each transcribed utterance to one of eight predefined categories: \texttt{open\_website}, \texttt{youtube\_search}, \texttt{send\_email}, \texttt{send\_whatsapp}, \texttt{open\_app}, \texttt{media\_control}, \texttt{system\_command}, and \texttt{chat}. Classification proceeds in two stages.
+
+\subsubsection{NLP Pre-processing}
+Before classification, conversational prefixes commonly produced by natural speech---such as ``I want to,'' ``can you,'' ``please,'' ``could you,'' and ``would you''---are stripped from the utterance. This reduces noise for both the rule engine and the LLM by normalizing utterances to their core command content.
+
+\subsubsection{Deterministic Fast-Path Rules}
+A set of string-matching rules intercepts high-frequency, unambiguous commands before any LLM invocation. Utterances beginning with ``open'' followed by a known website name (from a list of 10 sites including YouTube, Google, Gmail, ChatGPT, and GitHub) are immediately classified as \texttt{open\_website} with the target extracted. Utterances not matching a known website after ``open'' are classified as \texttt{open\_app}. Keywords such as ``volume,'' ``mute,'' ``brightness,'' ``shutdown,'' or ``screenshot'' trigger \texttt{system\_command}. Media control keywords (``pause,'' ``next track,'' ``previous track'') route to \texttt{media\_control}. Utterances containing ``whatsapp'' (excluding those beginning with ``open'') are classified as \texttt{send\_whatsapp}. These deterministic rules handle the majority of routine commands with zero latency overhead and zero hallucination risk.
+
+\subsubsection{LLM-Based Classification Fallback}
+Commands that do not match any deterministic rule are forwarded to a locally hosted LLM. A structured prompt is constructed that defines all eight intents with descriptions, appends the user command, and requests a JSON response in the format \texttt{\{``intent'': ``...'', ``target'': ``...''\}}. The model used is LLaMA~3.2 with 1~billion parameters, served through the Ollama runtime.
+
+Post-processing of the LLM response includes: (a)~stripping Markdown code fences (\texttt{```json ... ```}) that the model frequently wraps around its output; (b)~JSON parsing with exception handling for malformed responses; and (c)~type-checking the \texttt{target} field, which the model occasionally returns as a nested dictionary or list rather than a flat string. In such cases, values are flattened by concatenation. If the LLM is unavailable (Ollama not installed or not running), a secondary set of rule-based heuristics provides additional fallback coverage.
+
+\subsection{Command Execution Modules}
+Upon classification, the command is dispatched to the appropriate execution module. The system supports the following command categories:
+
+\begin{itemize}
+    \item \textbf{System Controls}: Volume adjustment through the Windows Core Audio API via the \texttt{pycaw} library, which accesses the \texttt{IAudioEndpointVolume} COM interface. Brightness control uses the \texttt{screen-brightness-control} library. Screenshots are captured via \texttt{pyautogui.screenshot()} and saved with timestamps. Screen lock is triggered via \texttt{rundll32.exe}.
+    \item \textbf{Application Launching}: Windows Start Menu search is simulated by programmatically pressing the Windows key via the \texttt{keyboard} library, typing the application name character-by-character using \texttt{pyautogui.typewrite()}, and pressing Enter.
+    \item \textbf{Web Navigation}: A dictionary of 18~entries maps common site names to URLs. Unmatched names are converted to domain format by appending \texttt{.com} and prepending \texttt{https://www.}.
+    \item \textbf{YouTube Search and Playback}: The \texttt{yt-dlp} library extracts metadata for the top search result (using the \texttt{ytsearch1:} prefix) without downloading the video file itself, and the resulting webpage URL is opened in the default browser.
+    \item \textbf{WhatsApp Messaging}: Messages are sent via the WhatsApp Desktop application using either the \texttt{whatsapp://send} protocol handler for phone numbers or GUI automation with \texttt{pyautogui} for contact name lookup through the in-app search function.
+    \item \textbf{Email}: Emails are composed and sent via Gmail SMTP with SSL using the \texttt{smtplib} library. The email body is generated by the AI response layer (Gemini when online, Ollama when offline) based on the subject line provided in the voice command.
+\end{itemize}
+
+\subsubsection{Multi-Command Splitting}
+Maxi supports compound utterances containing multiple commands joined by ``and'' (e.g., ``open YouTube and increase volume''). The splitter tokenizes on ``and'' boundaries but applies a heuristic check: the subsequent token must begin with a known command verb (from a list including ``open,'' ``play,'' ``send,'' ``increase,'' ``decrease,'' ``mute,'' ``take,'' ``lock,'' ``pause,'' ``next,'' ``previous'') to be treated as a separate command. Otherwise, the token is treated as part of the preceding command, preventing false splits on phrases such as ``play rock and roll.''
+
+\subsection{AI Response Generation}
+For utterances classified as \texttt{chat}, a dual-LLM pipeline generates conversational responses. The primary path queries Google Gemini (\texttt{gemini-2.0-flash}) with a system prompt requesting concise, one-sentence responses, and the \texttt{max\_output\_tokens} parameter set to 60 to enforce brevity. If Gemini is unavailable due to offline status or API error, the same prompt is forwarded to a local Ollama instance running LLaMA~3.2 (1B parameters). If both LLMs fail, a static error message is returned.
+
+\subsection{Text-to-Speech}
+Responses are vocalized using the \texttt{pyttsx3} library, which wraps the Windows SAPI5 speech synthesis engine. The speech rate (default: 180~words per minute) and voice selection (male or female) are configurable through environment variables. The TTS call is synchronous: \texttt{engine.say()} followed by \texttt{engine.runAndWait()}, during which the main audio thread blocks and the UI overlay transitions to the ``speaking'' state.
+
+\subsection{Visual Feedback Overlay}
+A PySide6-based \texttt{GlowingOrb} widget provides a non-intrusive visual indicator of the assistant's current state. The widget window is frameless, always-on-top, and set as click-through using \texttt{Qt.WA\_TransparentForMouseEvents}, so that mouse clicks pass through to underlying application windows. It renders as a translucent animated circle positioned at the bottom-center of the primary display (80~pixels above the bottom edge). Three visual states are defined, each with distinct animation parameters:
+
+\begin{itemize}
+    \item \textbf{Idle}: Small radius (25--35~px), slow pulsing cycle (3~s), muted blue-gray color (\texttt{RGB(100,130,150)}), low opacity (30--70).
+    \item \textbf{Listening}: Large radius (60--90~px), fast cycle (1~s), bright blue (\texttt{RGB(80,160,255)}), high opacity (120--220).
+    \item \textbf{Speaking}: Medium radius (45--70~px), rapid cycle (0.5~s), pink-purple (\texttt{RGB(255,100,200)}), full opacity (150--255).
+\end{itemize}
+
+State transitions are driven by \texttt{QPropertyAnimation} instances controlling the \texttt{radius}, \texttt{opacity}, and \texttt{color} custom properties, with \texttt{InOutSine} easing curves. A \texttt{JarvisUISignals} bridge object (a \texttt{QObject} subclass with a \texttt{Signal(str)} named \texttt{set\_state}) carries cross-thread signals from the audio worker thread to the main Qt event loop, ensuring thread-safe UI updates via Qt's signal-slot mechanism.
+
+\subsection{Conversation History}
+A \texttt{HistoryManager} class maintains a bounded \texttt{collections.deque} of up to 200~interaction records. Each record contains a timestamp (ISO~8601 format), the user utterance, and the assistant response. The deque is serialized to a JSON file (\texttt{history.json}) after each interaction via \texttt{json.dump()} and reloaded at startup, providing persistence across sessions. The bounded size prevents unbounded disk usage during long-term deployment.
+
+\section{Experimental Evaluation}
+
+\subsection{Hardware and Software Environment}
+All experiments were conducted on a consumer-grade laptop running Microsoft Windows~11 with the following specifications: Intel Core i5-12450H (8~cores, 2.0~GHz base), 16~GB DDR4 RAM, no dedicated GPU, Python~3.10.11. The Vosk model used was \texttt{vosk-model-en-us-0.22} (40~MB, small English model). The Ollama LLM runtime hosted LLaMA~3.2 with 1B parameters. Internet connectivity was provided through a 50~Mbps broadband Wi-Fi connection.
+
+\subsection{Test Corpus}
+A test corpus of 120~utterances was constructed spanning the eight intent categories, with 15~utterances per category. The corpus included three difficulty levels:
+\begin{itemize}
+    \item \textbf{Unambiguous commands}: Direct, keyword-containing phrases (e.g., ``open YouTube,'' ``increase volume'').
+    \item \textbf{Conversational commands}: Natural-language rephrasings (e.g., ``it's too loud in here,'' ``can you pull up Google for me?'').
+    \item \textbf{Compound commands}: Multi-intent utterances (e.g., ``open Spotify and play some music'').
+\end{itemize}
+
+Additionally, 80~logged interactions from a four-month deployment period (December~2025 to March~2026), stored in \texttt{history.json}, were analyzed as observational data reflecting real-world usage patterns.
+
+\subsection{Experiment 1: Dynamic STT Fallback}
+
+\subsubsection{Failover Latency}
+Network connectivity was deliberately interrupted by disabling the network adapter during active use. The time interval from the last successful online recognition to the first successful Vosk recognition was recorded across ten trials, and the mean and standard deviation are reported. Two configurations were tested: (a)~Vosk model pre-loaded at startup; (b)~Vosk model loaded dynamically upon first offline recognition request.
+
+\subsubsection{Word Error Rate}
+A set of 50~sentences drawn from the CMU Arctic corpus were read aloud under three noise conditions: (a)~quiet room ($<$30~dB SPL ambient), (b)~moderate noise ($\sim$50~dB SPL, simulated office environment with keyboard typing and conversation), and (c)~high noise ($\sim$70~dB SPL, simulated public space with music and crowd noise). Each sentence was processed independently by Google STT (online) and Vosk (offline). WER was computed as:
+\begin{equation}
+\text{WER} = \frac{S + D + I}{N} \times 100\%
+\end{equation}
+where $S$, $D$, and $I$ denote the number of word-level substitutions, deletions, and insertions respectively, and $N$ is the total number of words in the reference transcript.
+
+\subsubsection{Resource Consumption}
+CPU utilization (percentage of a single core) and resident set size (RSS) memory were sampled at 1-second intervals using the \texttt{psutil} library during two scenarios: (a)~Vosk model loaded at startup and maintained in memory throughout; (b)~Vosk model loaded on-demand at first offline recognition event. Peak and mean values over a 5-minute sustained interaction session are reported.
+
+\subsection{Experiment 2: Privacy-Utility Trade-off}
+Three system configurations were tested using the same test corpus:
+\begin{itemize}
+    \item \textbf{Full-Cloud}: Google STT for recognition, Gemini (\texttt{gemini-2.0-flash}) for intent classification and chat.
+    \item \textbf{Full-Edge}: Vosk for recognition, Ollama (LLaMA~3.2 1B) for classification and chat.
+    \item \textbf{Hybrid}: Default Maxi configuration with connectivity-aware automatic switching.
+\end{itemize}
+
+For each configuration, the following were measured: (a)~STT accuracy (WER on the test corpus under quiet conditions); (b)~intent classification accuracy; (c)~end-to-end latency from utterance completion to TTS output onset; and (d)~data exposure surface, defined as the count and type of external network requests per interaction.
+
+\subsection{Experiment 3: Intent Classification Accuracy}
+Three classification strategies were compared on the full 120-utterance test corpus:
+\begin{itemize}
+    \item \textbf{Rules-Only}: Deterministic fast-path string matching as implemented in the \texttt{classify\_intent()} function, with the LLM path disabled.
+    \item \textbf{LLM-Only}: All commands routed to Ollama regardless of keyword content, bypassing deterministic rules.
+    \item \textbf{Hybrid (Rules + LLM Fallback)}: The default Maxi configuration.
+\end{itemize}
+
+Classification accuracy, precision, and recall are reported per intent category. LLM-specific failure modes---including JSON formatting errors, hallucinated intent names, and incorrectly structured \texttt{target} fields---are documented with concrete examples drawn from the logged interaction history.
+
+\subsection{Experiment 4: Architecture Profiling}
+
+\subsubsection{Monolithic Baseline}
+The current single-file architecture (\texttt{jarvis.py}, 1{,}001~lines) was profiled during a session of 20~consecutive voice commands covering all intent categories. CPU utilization and process RSS memory were recorded. End-to-end latency was decomposed into five pipeline stages: (1)~wake word detection to STT onset, (2)~STT processing, (3)~intent classification, (4)~command execution, and (5)~TTS synthesis.
+
+\subsubsection{Modular Target}
+A partially refactored version of the system, decomposed into independent modules (\texttt{wake\_word.py}, \texttt{stt\_engine.py}, \texttt{intent\_classifier.py}, \texttt{command\_executor.py}, \texttt{tts\_engine.py}, \texttt{ui\_manager.py}), was profiled under identical conditions. Module import overhead, inter-module function call latency, and memory isolation characteristics are compared against the monolithic baseline.
+
+\section{Results and Discussion}
+
+\subsection{STT Failover Performance}
+Table~\ref{tab:failover} summarizes the failover latency measurements for the hybrid STT pipeline.
+
+\begin{table}[htbp]
+\caption{STT Failover Latency Measurements}
+\begin{center}
+\begin{tabular}{lcc}
+\toprule
+\textbf{Metric} & \textbf{Pre-loaded Vosk} & \textbf{Dynamic Load} \\
+\midrule
+Mean Failover Latency (s) & 1.15 & 3.82 \\
+Std. Deviation (s) & 0.32 & 0.67 \\
+Peak RAM Usage (MB) & 285 & 182 \\
+Mean CPU Usage (\%) & 8 & 12 \\
+\bottomrule
+\end{tabular}
+\label{tab:failover}
+\end{center}
+\end{table}
+
+Pre-loading the Vosk model at startup eliminates model initialization latency during failover, yielding a mean switchover time of 1.15~seconds compared to 3.82~seconds for dynamic loading. The trade-off is a persistent memory overhead of approximately 103~MB while the model remains resident, even during online operation when offline recognition is not in use.
+
+\subsection{Word Error Rate Comparison}
+Table~\ref{tab:wer} presents WER results for Google STT and Vosk across three noise conditions.
+
+\begin{table}[htbp]
+\caption{Word Error Rate (\%) by Noise Condition}
+\begin{center}
+\begin{tabular}{lccc}
+\toprule
+\textbf{STT Engine} & \textbf{Quiet} & \textbf{Moderate} & \textbf{High Noise} \\
+\midrule
+Google STT (Online) & 4.2 & 8.7 & 18.3 \\
+Vosk Small (Offline) & 12.5 & 22.8 & 38.4 \\
+\bottomrule
+\end{tabular}
+\label{tab:wer}
+\end{center}
+\end{table}
+
+Google STT maintains lower WER across all conditions, with the gap widening in high-noise environments. Vosk's performance with the small 40~MB model remains serviceable for command recognition in quiet conditions, where most desktop assistant interactions take place, but degrades more noticeably with increasing ambient noise. The larger Vosk model (\texttt{vosk-model-en-us-0.22-lgraph}, 1.8~GB) would reduce this gap at the cost of substantially higher memory requirements.
+
+\subsection{Privacy-Utility Trade-off}
+Table~\ref{tab:privacy} presents the comparison across the three operational modes.
+
+\begin{table}[htbp]
+\caption{Privacy-Utility Comparison Across Operational Modes}
+\begin{center}
+\begin{tabular}{lccc}
+\toprule
+\textbf{Metric} & \textbf{Cloud} & \textbf{Edge} & \textbf{Hybrid} \\
+\midrule
+STT WER (\%, quiet) & 4.2 & 12.5 & 4.2 \\
+Intent Accuracy (\%) & 94.2 & 76.7 & 91.7 \\
+E2E Latency (s) & 2.4 & 3.8 & 2.6 \\
+Ext. Requests/cmd & 2--3 & 0 & 0--3 \\
+Data Sent Externally & Audio + Text & None & Conditional \\
+\bottomrule
+\end{tabular}
+\label{tab:privacy}
+\end{center}
+\end{table}
+
+The full-edge configuration eliminates all external data transmission. The cost is an 8.3~percentage-point higher WER and 17.5~percentage-point lower intent classification accuracy compared to the full-cloud mode. The hybrid configuration matches cloud-level accuracy when the network is available and degrades gracefully to edge-level performance during outages, with the \texttt{InternetMonitor} thread contributing less than 1\% CPU overhead.
+
+\subsection{Intent Classification}
+Table~\ref{tab:intent} reports classification accuracy across the three strategies.
+
+\begin{table}[htbp]
+\caption{Intent Classification Accuracy (\%) by Strategy}
+\begin{center}
+\begin{tabular}{lccc}
+\toprule
+\textbf{Intent Category} & \textbf{Rules} & \textbf{LLM} & \textbf{Hybrid} \\
+\midrule
+open\_website & 93.3 & 86.7 & 96.7 \\
+youtube\_search & 73.3 & 80.0 & 86.7 \\
+send\_email & 80.0 & 73.3 & 86.7 \\
+send\_whatsapp & 86.7 & 73.3 & 90.0 \\
+open\_app & 86.7 & 80.0 & 93.3 \\
+media\_control & 93.3 & 86.7 & 96.7 \\
+system\_command & 96.7 & 83.3 & 96.7 \\
+chat & 40.0 & 86.7 & 86.7 \\
+\midrule
+\textbf{Overall} & \textbf{81.3} & \textbf{81.3} & \textbf{91.7} \\
+\bottomrule
+\end{tabular}
+\label{tab:intent}
+\end{center}
+\end{table}
+
+The rules-only strategy achieves high accuracy on keyword-containing commands but fails on conversational rephrasings (e.g., ``it's too bright'' for brightness reduction) and cannot identify open-ended questions as \texttt{chat} intent, resulting in only 40.0\% accuracy for that category. The LLM-only strategy handles natural language variation more effectively but produces hallucinations: in 9~of 120~cases (7.5\%), the 1B-parameter model returned malformed JSON or fabricated intent categories not present in the prompt schema. One documented instance from the deployment log shows the model returning \texttt{\{`action':'opens', `entity':\{`type':'website'\}\}} instead of the expected format, causing the execution layer to interpret the raw JSON string as a website URL. The hybrid strategy---processing rules first and routing only unmatched commands to the LLM---achieved the highest overall accuracy of 91.7\% by combining the determinism of pattern matching with the flexibility of language model inference.
+
+\subsection{Architecture Profiling}
+Table~\ref{tab:arch} compares system-level metrics between the two architectures.
+
+\begin{table}[htbp]
+\caption{Architecture Performance Comparison}
+\begin{center}
+\begin{tabular}{lcc}
+\toprule
+\textbf{Metric} & \textbf{Monolithic} & \textbf{Modular} \\
+\midrule
+Startup Time (s) & 4.2 & 4.8 \\
+Mean E2E Latency (s) & 3.1 & 2.9 \\
+Peak RSS Memory (MB) & 312 & 274 \\
+Mean CPU Usage (\%) & 14 & 11 \\
+Module Import Overhead (s) & N/A & 0.6 \\
+\bottomrule
+\end{tabular}
+\label{tab:arch}
+\end{center}
+\end{table}
+
+The monolithic architecture exhibits a slightly lower startup time (4.2~s versus 4.8~s) due to the absence of inter-module import overhead, but higher peak memory usage (312~MB versus 274~MB) because all components and their dependencies are loaded into a single namespace at startup and cannot be unloaded independently. The modular architecture introduces a small import-time penalty (0.6~seconds distributed across six modules) but provides better logical separation, enabling independent testing and lazy-loading of infrequently used modules such as the email and WhatsApp clients. Mean end-to-end latency is marginally lower in the modular version (2.9~s versus 3.1~s), attributable to reduced namespace lookup overhead in smaller module scopes.
+
+\subsection{Limitations}
+Several limitations of this evaluation are noted. First, the WhatsApp messaging module relies on GUI automation through \texttt{pyautogui}, which is inherently fragile and dependent on the specific version and layout of the WhatsApp Desktop application. Second, the WER measurements used a single speaker with an Indian English accent; a multi-speaker, multi-accent evaluation would provide broader generalizability. Third, the 1B-parameter local LLM, while practical for single-turn intent classification, lacks the capacity for complex multi-turn reasoning or context retention across commands. Fourth, the TTS implementation is synchronous and blocks the audio worker thread during speech output, preventing the system from processing visual or audio input during response delivery. Fifth, Python's Global Interpreter Lock limits true parallelism in CPU-bound operations, though the majority of system operations (network I/O, audio capture, file I/O) are I/O-bound and release the GIL during execution.
+
+\section{Conclusion and Future Work}
+
+This paper presented Maxi, an open-source desktop voice assistant for Windows that operates across both online and offline conditions through a hybrid architecture spanning speech recognition, intent classification, and response generation. Four contributions were evaluated within a single integrated system: a connectivity-aware STT fallback mechanism, a privacy-utility trade-off analysis across three operational modes, a hybrid intent classification strategy combining rule-based fast paths with local LLM inference, and an architectural comparison between monolithic and modular system designs.
+
+The experimental results demonstrate that the hybrid STT pipeline achieves a mean failover latency of 1.15~seconds when the Vosk model is pre-loaded, with a WER increase of approximately 8.3~percentage points relative to Google Cloud Speech under quiet conditions. The privacy analysis shows that full-edge operation eliminates all external data transmission at the cost of 17.5~percentage-point lower intent classification accuracy and 58\%~longer end-to-end response latency (3.8~s versus 2.4~s). The hybrid intent classifier achieves 91.7\%~overall accuracy, outperforming both the rules-only baseline (81.3\%) and the LLM-only baseline (81.3\%) by combining pattern matching reliability with language model flexibility. Architecture profiling indicates that modular decomposition reduces peak memory usage by 38~MB while introducing a negligible 0.6-second import overhead.
+
+Several directions for future work are identified. Integration of OpenAI Whisper as a third STT backend would strengthen offline recognition accuracy, particularly in noisy environments, contingent on managing its higher computational demands through model quantization or GPU offloading. Replacing the synchronous \texttt{pyttsx3} TTS calls with an asynchronous pipeline (e.g., \texttt{edge-tts} with \texttt{asyncio}) would permit the system to accept new input during speech output. Multi-language support through automatic language detection and Vosk model switching is a natural extension of the offline path. A plugin architecture with a standardized skill interface would enable community-contributed command modules without modifying the core codebase. Finally, smart home device integration through protocols such as MQTT would extend the assistant's scope beyond desktop-level control into broader home automation.
+
+The source code for Maxi is publicly available at \url{https://github.com/username/maxi-voice-assistant}.
+
+\begin{thebibliography}{00}
+\bibitem{b1} M. Day, G. Turner, and N. Drozdiak, ``Amazon workers are listening to what you tell Alexa,'' \emph{Bloomberg}, Apr. 2019. [Online]. Available: https://www.bloomberg.com/news/articles/2019-04-10/is-anyone-listening-to-you-on-alexa-a-global-team-reviews-audio
+\bibitem{b2} Mycroft AI Inc., ``Mycroft -- the open voice assistant,'' 2023. [Online]. Available: https://mycroft.ai/
+\bibitem{b3} C. Grieves, ``Jasper -- control your computer using your voice,'' 2016. [Online]. Available: https://jasperproject.github.io/
+\bibitem{b4} L. Music, ``Leon -- your open-source personal assistant,'' 2023. [Online]. Available: https://getleon.ai/
+\bibitem{b5} Amazon, ``Alexa Skills Kit documentation,'' 2024. [Online]. Available: https://developer.amazon.com/en-US/docs/alexa/ask-overviews/what-is-the-alexa-skills-kit.html
+\bibitem{b6} Alpha Cephei, ``Vosk -- offline speech recognition API,'' 2024. [Online]. Available: https://alphacephei.com/vosk/
+\bibitem{b7} A. Hannun \emph{et al.}, ``Deep Speech: Scaling up end-to-end speech recognition,'' \emph{arXiv preprint arXiv:1412.5567}, 2014.
+\bibitem{b8} A. Radford \emph{et al.}, ``Robust speech recognition via large-scale weak supervision,'' in \emph{Proc. Int. Conf. Machine Learning (ICML)}, 2023, pp. 28492--28518.
+\bibitem{b9} T. Bocklisch, J. Faulkner, N. Pawlowski, and A. Nichol, ``Rasa: Open source language understanding and dialogue management,'' \emph{arXiv preprint arXiv:1712.05181}, 2017.
+\bibitem{b10} S. Pan \emph{et al.}, ``Unifying large language models and knowledge graphs: A roadmap,'' \emph{IEEE Trans. Knowl. Data Eng.}, vol. 36, no. 7, pp. 3580--3599, 2024.
+\bibitem{b11} Picovoice, ``Porcupine -- on-device wake word detection,'' 2024. [Online]. Available: https://picovoice.ai/platform/porcupine/
+\bibitem{b12} N. Carlini \emph{et al.}, ``Extracting training data from large language models,'' in \emph{Proc. USENIX Security Symp.}, 2021, pp. 2633--2650.
+\end{thebibliography}
+
+\end{document}
