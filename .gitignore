@@ -29,6 +29,7 @@ wheels/
 # Screenshots directory
 screenshots/
 *.png
+!fig1.png
 *.jpg
 *.jpeg
 
